@@ -1,5 +1,6 @@
 node_modules/
 .netlify/
 .env
-*.local.env.*
+.env.*
+*.local
 *.log
