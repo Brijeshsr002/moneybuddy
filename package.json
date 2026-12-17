@@ -1,0 +1,20 @@
+{
+  "name": "money-buddies",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared expense tracker PWA for Me and Brijesh (Google Drive storage, web push).",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "vapid": "web-push generate-vapid-keys"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.13",
+    "nodemailer": "^6.10.1",
+    "web-push": "^3.6.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
