@@ -1,7 +1,7 @@
 // Monthly PDF report built from the shared data.
 
 import { Pdf, A4 } from './pdf.js';
-import { summarize, byCategory, periodRange, periodLabel, activeTx, accountBalances, dailyTotals } from './money.js';
+import { summarize, byCategory, periodRange, periodLabel, activeTx, accountBalances, monthMoney, dailyTotals } from './money.js';
 import { spendingTips, goalPlan } from './insights.js';
 import { formatINR, formatDate, formatDateTime } from './util.js';
 
@@ -64,6 +64,21 @@ export function buildMonthlyReport(data, month, { names = { me: 'Koshika', brije
     y += 26;
   }
   y += 8;
+
+  // What each person had in UPI and cash, first day and last day
+  const held = ['me', 'brijesh'].map((who) => [names[who], monthMoney(data, who, month)]).filter(([, m]) => m.set);
+  if (held.length) {
+    section('Opening and closing balance');
+    ['Opening UPI', 'Opening cash', 'Closing UPI', 'Closing cash'].forEach((t, i) => pdf.text(M + 190 + i * ((RIGHT - M - 190) / 3), y, t, { size: 9, bold: true, color: C.muted, align: 'right' }));
+    y += 16;
+    for (const [name, m] of held) {
+      need(20);
+      pdf.text(M, y, name, { size: 10, bold: true });
+      [m.opening.upi, m.opening.cash, m.closing.upi, m.closing.cash].forEach((v, i) => pdf.text(M + 190 + i * ((RIGHT - M - 190) / 3), y, formatINR(v), { size: 10, align: 'right' }));
+      y += 18;
+    }
+    y += 8;
+  }
 
   // Categories
   const cats = byCategory(data, { view: 'all', ...range });

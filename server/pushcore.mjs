@@ -1,7 +1,7 @@
-// Push notification logic, independent of Netlify so it can be unit-tested.
+// Push notification logic, independent of the host so it can be unit-tested.
 //
 // Security model:
-// - Family-passcode mode (Netlify Blobs database): the call carries the
+// - Family-passcode mode (the site database): the call carries the
 //   passcode, checked by cloudcore; the data is read from the server's own store.
 // - Google Drive mode: every call carries the person's Google access token. We check it with
 //   Google (and that it was issued to OUR OAuth client), then read the shared
@@ -11,7 +11,7 @@
 //   shared file, was made by the caller, and is marked to notify.
 // - Each event is sent at most once (claim marker), so retries never duplicate.
 
-import { formatEvent } from '../../public/js/core/notify.js';
+import { formatEvent } from '../public/js/core/notify.js';
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -75,12 +75,10 @@ export function createPushCore({ fetchFn = fetch, store, sendPush, sendMail = nu
 
   // Who is calling, the shared data, and the key the alerts are filed under.
   async function who(auth, body) {
-    if (cloud && /^Passcode\s/.test(auth || '')) {
-      await cloud.checkKey(auth, caller);
+    if (cloud && /^Family\s/.test(auth || '')) {
+      const { profile } = await cloud.checkKey(auth, caller);
       const { data } = await cloud.read();
       if (!data) throw new HttpError(404, 'There is no shared data yet.');
-      const profile = body.profile === 'me' || body.profile === 'brijesh' ? body.profile : null;
-      if (!profile) throw new HttpError(400, 'Choose Koshika or Brijesh first.');
       return { data, profile, fileId: 'cloud' };
     }
     const { token, email } = await verifyCaller(auth);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCloudCore, HttpError } from '../netlify/lib/cloudcore.mjs';
-import { createPushCore } from '../netlify/lib/pushcore.mjs';
+import { createCloudCore, HttpError } from '../server/cloudcore.mjs';
+import { createPushCore } from '../server/pushcore.mjs';
 import { emptyData } from '../public/js/core/model.js';
 
 // In-memory stand-in for a Netlify Blobs store, with the same conditional-write rules.
@@ -24,14 +24,18 @@ function fakeBlobs() {
   };
 }
 const data0 = () => emptyData({ now: '2026-12-01T00:00:00Z', actor: 'me', epochId: 'ep1' });
-const PASS = 'Passcode tiger-mango-42';
+const fam = (o) => 'Family ' + Buffer.from(JSON.stringify(o)).toString('base64url');
+const K = (o = {}) => fam({ pass: 'tiger-mango-42', who: 'me', pin: '1111', ...o });
+const B = (o = {}) => fam({ pass: 'tiger-mango-42', who: 'brijesh', pin: '2222', ...o });
+const PASS = K({ claim: true });
 
 test('cloud: passcode is required and checked', async () => {
   const core = createCloudCore({ store: fakeBlobs(), passcode: 'tiger-mango-42' });
   await assert.rejects(core.checkKey('', 'ip1'), (e) => e instanceof HttpError && e.status === 401);
-  await assert.rejects(core.checkKey('Passcode wrong', 'ip1'), (e) => e.status === 401);
+  await assert.rejects(core.checkKey(K({ pass: 'wrong' }), 'ip1'), (e) => e.status === 401);
+  await assert.rejects(core.checkKey('Passcode tiger-mango-42', 'ip1'), (e) => e.status === 401); // old style: no PIN
   await core.checkKey(PASS, 'ip1');
-  await core.checkKey('Passcode  tiger-mango-42 ', 'ip1'); // spaces around are ignored
+  await core.checkKey(K({ pass: ' tiger-mango-42 ' }), 'ip1'); // spaces around are ignored
   const off = createCloudCore({ store: fakeBlobs(), passcode: '' });
   await assert.rejects(off.checkKey(PASS, 'ip1'), (e) => e.status === 503);
 });
@@ -39,7 +43,7 @@ test('cloud: passcode is required and checked', async () => {
 test('cloud: 10 wrong passcodes lock that caller for the window, others still work', async () => {
   let t = Date.parse('2026-12-16T10:00:00Z');
   const core = createCloudCore({ store: fakeBlobs(), passcode: 'tiger-mango-42', now: () => new Date(t) });
-  for (let i = 0; i < 10; i++) await assert.rejects(core.checkKey('Passcode nope', 'bad-ip'));
+  for (let i = 0; i < 10; i++) await assert.rejects(core.checkKey(K({ pass: 'nope' }), 'bad-ip'));
   await assert.rejects(core.checkKey(PASS, 'bad-ip'), (e) => e.status === 429);
   await core.checkKey(PASS, 'good-ip');
   t += 16 * 60 * 1000;
@@ -102,15 +106,41 @@ test('alerts in passcode mode: right passcode and a chosen profile are needed', 
   const sent = [];
   const core = createPushCore({ store, sendPush: async (s, p) => { sent.push(JSON.parse(p)); }, cloud, caller: 'ip1', fetchFn: () => { throw new Error('Google must not be called'); } });
   const sub = { endpoint: 'https://push.example/abc', keys: { p256dh: 'k', auth: 'a' } };
-  await assert.rejects(core.subscribe({ auth: 'Passcode wrong', body: { profile: 'brijesh', subscription: sub } }), (e) => e.status === 401);
-  await assert.rejects(core.subscribe({ auth: PASS, body: { subscription: sub } }), (e) => e.status === 400);
-  assert.equal((await core.subscribe({ auth: PASS, body: { profile: 'brijesh', subscription: sub } })).profile, 'brijesh');
+  await cloud.checkKey(B({ claim: true }), 'ip1');
+  await assert.rejects(core.subscribe({ auth: B({ pass: 'wrong' }), body: { subscription: sub } }), (e) => e.status === 401);
+  // The profile in the body is ignored: who you are comes from your PIN.
+  assert.equal((await core.subscribe({ auth: B(), body: { profile: 'me', subscription: sub } })).profile, 'brijesh');
   // Brijesh cannot send an alert for Koshika's entry.
-  await assert.rejects(core.notify({ auth: PASS, body: { profile: 'brijesh', eventId: 'evt_abc1' } }), (e) => e.status === 403);
+  await assert.rejects(core.notify({ auth: B(), body: { eventId: 'evt_abc1' } }), (e) => e.status === 403);
   const r = await core.notify({ auth: PASS, body: { profile: 'me', eventId: 'evt_abc1' } });
   assert.equal(r.sent, 1);
   assert.equal(sent.length, 1);
   // Sent once only.
   assert.equal((await core.notify({ auth: PASS, body: { profile: 'me', eventId: 'evt_abc1' } })).skipped, 'already-sent');
   assert.ok(kv.has('files/cloud'));
+});
+
+test('cloud: each person has their own PIN, set once, needed to act as them', async () => {
+  const blobs = fakeBlobs();
+  const core = createCloudCore({ store: blobs, passcode: 'tiger-mango-42' });
+  // No PIN yet and not connecting: refused.
+  await assert.rejects(core.checkKey(K(), 'ip1'), (e) => e.status === 401 && /no PIN yet/.test(e.message));
+  // Bad PIN shape and bad person.
+  await assert.rejects(core.checkKey(K({ pin: '12', claim: true }), 'ip1'), (e) => e.status === 401);
+  await assert.rejects(core.checkKey(K({ who: 'someone', claim: true }), 'ip1'), (e) => e.status === 401);
+  // Koshika sets her PIN on connect; it is stored hashed.
+  assert.deepEqual(await core.checkKey(K({ claim: true }), 'ip1'), { profile: 'me', pinCreated: true });
+  assert.ok(!JSON.stringify(blobs.m.get('pin/me').data).includes('1111'));
+  assert.equal((await core.checkKey(K(), 'ip1')).profile, 'me');
+  // Someone with the family passcode cannot take over Koshika with another PIN, even with claim.
+  await assert.rejects(core.checkKey(K({ pin: '9999', claim: true }), 'ip2'), (e) => e.status === 401 && /Wrong PIN for Koshika/.test(e.message));
+  // Brijesh has his own PIN.
+  assert.equal((await core.checkKey(B({ claim: true }), 'ip1')).pinCreated, true);
+  await assert.rejects(core.checkKey(B({ pin: '1111' }), 'ip1'), (e) => e.status === 401);
+  // Wrong PINs count toward the lockout.
+  for (let i = 0; i < 10; i++) await assert.rejects(core.checkKey(K({ pin: '0000' }), 'guess-ip'));
+  await assert.rejects(core.checkKey(K(), 'guess-ip'), (e) => e.status === 429);
+  // The owner can reset a forgotten PIN.
+  await core.resetPin('me');
+  assert.equal((await core.checkKey(K({ pin: '4321', claim: true }), 'ip1')).pinCreated, true);
 });

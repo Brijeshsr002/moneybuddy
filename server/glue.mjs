@@ -1,12 +1,12 @@
-// Connects pushcore to Netlify: Blobs for storage, web-push for phone alerts,
-// nodemailer (SMTP) for email. All secrets come from Netlify environment
+// Connects the server code to Vercel: Upstash Redis for storage, web-push for
+// phone alerts, nodemailer (SMTP) for email. All secrets come from Vercel environment
 // variables, never from the frontend.
 
 import webpush from 'web-push';
 import nodemailer from 'nodemailer';
-import { getStore } from '@netlify/blobs';
+import { createRedisStore } from './redis.mjs';
 import { createPushCore, sendNightlyReminders, sendMissedDayAlerts, HttpError } from './pushcore.mjs';
-import { createCloudCore } from './cloudcore.mjs';
+import { createCloudCore, HttpError as DataError } from './cloudcore.mjs';
 
 const env = (k) => (process.env[k] || '').trim();
 
@@ -18,26 +18,34 @@ export function emailEnabled() {
   return !!(env('SMTP_HOST') && env('SMTP_USER') && env('SMTP_PASS'));
 }
 
-export function cloudEnabled() { return !!env('FAMILY_PASSCODE'); }
+// The Marketplace add-on uses one of these two name pairs, depending on its version.
+const dbUrl = () => env('KV_REST_API_URL') || env('UPSTASH_REDIS_REST_URL');
+const dbToken = () => env('KV_REST_API_TOKEN') || env('UPSTASH_REDIS_REST_TOKEN');
+const appUrl = () => env('APP_URL') || (env('VERCEL_PROJECT_PRODUCTION_URL') ? `https://${env('VERCEL_PROJECT_PRODUCTION_URL')}` : '');
+export function cloudEnabled() { return !!(env('FAMILY_PASSCODE') && dbUrl() && dbToken()); }
+function redis(name) {
+  if (!dbUrl() || !dbToken()) throw new DataError(503, 'The database is not connected yet. Add Upstash Redis to this project in Vercel, then redeploy.');
+  return createRedisStore({ url: dbUrl(), token: dbToken(), prefix: `mb:${name}:` });
+}
 
-// The shared data store (Netlify Blobs). Separate from the push store.
+// The shared data store. Separate from the push store.
 export function cloudCore() {
   return createCloudCore({
-    store: getStore({ name: 'money-buddies-data', consistency: 'strong' }),
+    store: redis('data'),
     passcode: env('FAMILY_PASSCODE'),
     log: (...a) => console.log('[data]', ...a),
   });
 }
 
-// Who is calling, for counting wrong passcodes (Netlify sets this header).
+// Who is calling, for counting wrong passcodes (Vercel sets this header).
 export function callerOf(req) {
-  return req.headers.get('x-nf-client-connection-ip') || req.headers.get('x-forwarded-for') || 'unknown';
+  return req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for') || 'unknown';
 }
 
 function makeStore() {
-  const blobs = getStore({ name: 'money-buddies-push', consistency: 'strong' });
+  const blobs = redis('push');
   return {
-    get: (k) => blobs.get(k, { type: 'json' }),
+    get: (k) => blobs.get(k),
     set: (k, v) => blobs.setJSON(k, v),
     async claim(k, v) {
       const r = await blobs.setJSON(k, v, { onlyIfNew: true });
@@ -73,7 +81,7 @@ function makeCore(caller = '') {
     store: makeStore(),
     sendPush: makeSender(),
     sendMail: makeMailer(),
-    appUrl: env('APP_URL') || env('URL'),
+    appUrl: appUrl(),
     clientId: env('GOOGLE_CLIENT_ID'),
     allowedEmails: env('ALLOWED_EMAILS').split(','),
     log: (...a) => console.log('[push]', ...a),
@@ -84,7 +92,7 @@ export async function runNightly() {
   if (!pushEnabled()) return { skipped: 'push not configured' };
   return sendNightlyReminders({
     store: makeStore(), sendPush: makeSender(), sendMail: makeMailer(),
-    appUrl: env('APP_URL') || env('URL'),
+    appUrl: appUrl(),
     log: (...a) => console.log('[nightly]', ...a),
   });
 }
@@ -93,7 +101,7 @@ export async function runMorning() {
   if (!pushEnabled()) return { skipped: 'push not configured' };
   return sendMissedDayAlerts({
     store: makeStore(), sendPush: makeSender(), sendMail: makeMailer(),
-    appUrl: env('APP_URL') || env('URL'),
+    appUrl: appUrl(),
     log: (...a) => console.log('[morning]', ...a),
   });
 }
@@ -111,7 +119,7 @@ export function route(action, methods = ['POST']) {
       const result = await core[action]({ auth: req.headers.get('authorization'), body });
       return json(200, result);
     } catch (err) {
-      if (err instanceof HttpError) return json(err.status, { error: err.message });
+      if (err instanceof HttpError || err instanceof DataError) return json(err.status, { error: err.message });
       console.error('[push] unexpected error', err && err.name);
       return json(500, { error: 'Push service error.' });
     }

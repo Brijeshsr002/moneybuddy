@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "rewrites": [{ "source": "/api/:fn", "destination": "/api/index?fn=:fn" }],
+  "crons": [
+    { "path": "/api/cron-nightly", "schedule": "30 15 * * *" },
+    { "path": "/api/cron-morning", "schedule": "30 3 * * *" }
+  ],
+  "headers": [
+    { "source": "/(.*)", "headers": [
+      { "key": "X-Content-Type-Options", "value": "nosniff" },
+      { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+      { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
+      { "key": "X-Frame-Options", "value": "DENY" }
+    ] },
+    { "source": "/(sw.js|config.js)", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] }
+  ]
+}

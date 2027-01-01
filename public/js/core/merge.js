@@ -7,7 +7,7 @@
 
 import { clone } from './util.js';
 
-const COLLECTIONS = ['accounts', 'transactions', 'goals', 'events', 'reports', 'closures', 'budgets', 'recurring', 'gifts'];
+const COLLECTIONS = ['accounts', 'transactions', 'goals', 'events', 'reports', 'closures', 'budgets', 'recurring', 'gifts', 'settlements'];
 
 function stable(o) {
   return JSON.stringify(o, Object.keys(o).sort());

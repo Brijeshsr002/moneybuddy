@@ -3,6 +3,8 @@
 // That lets the sync engine safely re-apply an operation after a write race.
 
 import { clone, isISODate, ValidationError, ConflictError, NotFoundError } from './util.js';
+import { openingBalances, moneyKind } from './money.js';
+import { DEFAULT_VEHICLES, cleanFuel, cleanVehicles } from './fuel.js';
 
 export const PROFILES = ['me', 'brijesh'];
 export const OWNERS = ['me', 'brijesh', 'together'];
@@ -45,6 +47,7 @@ export function emptyData({ now, actor, epochId }) {
       timeZone: 'Asia/Kolkata',
       expenseCategories: [...DEFAULT_EXPENSE_CATEGORIES],
       incomeCategories: [...DEFAULT_INCOME_CATEGORIES],
+      vehicles: clone(DEFAULT_VEHICLES),
     },
     accounts: [
       acc('acc_me_main', 'Koshika - Main account', 'me', 'bank'),
@@ -61,6 +64,7 @@ export function emptyData({ now, actor, epochId }) {
     budgets: [],
     recurring: [],
     gifts: [],
+    settlements: [],
     reads: { me: [], brijesh: [] },
   };
 }
@@ -91,9 +95,61 @@ export function validateData(d) {
   if (!Array.isArray(d.budgets)) d.budgets = [];
   if (!Array.isArray(d.recurring)) d.recurring = [];
   if (!Array.isArray(d.gifts)) d.gifts = [];
+  if (!Array.isArray(d.settlements)) d.settlements = [];
   for (const [k, v] of [['emailAlerts', true], ['nightlyReminder', true], ['nightlyEmail', false], ['missedDayAlerts', true]]) if (d.settings[k] === undefined) d.settings[k] = v;
   if (d.settings.autoMonthlyPdf === undefined) d.settings.autoMonthlyPdf = true;
+  if (!Array.isArray(d.settings.vehicles)) d.settings.vehicles = clone(DEFAULT_VEHICLES);
   return d;
+}
+
+// ---------- UPI and cash ----------
+// Cash is paid from the person's cash account, UPI, card and net banking from a
+// bank account. Joint accounts, and people without a cash account, stay as chosen.
+export function payAccount(data, who, method, id) {
+  const a = data.accounts.find((x) => x.id === id);
+  if (!a || a.owner !== who) return id;
+  const pick = (type) => data.accounts.find((x) => x.owner === who && x.type === type && !x.archived)?.id || id;
+  if (method === 'Cash' && a.type !== 'cash') return pick('cash');
+  if (['UPI', 'Card', 'Net banking'].includes(method) && a.type === 'cash') return pick('bank');
+  return id;
+}
+
+// What a person had in UPI (bank) and cash when a month began. Kept on the
+// accounts, so every balance in the app starts from the same numbers.
+export function opSetOpening(who, month, { upi, cash }, ctx) {
+  requireCtx(ctx);
+  return (data) => {
+    const p = [];
+    if (!PROFILES.includes(who) || who !== ctx.actor) p.push('You can set only your own opening balance.');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) p.push('Choose the month.');
+    for (const v of [upi, cash]) if (!Number.isInteger(v) || v < 0 || v > MAX_AMOUNT) { p.push('Enter UPI and cash as zero or more.'); break; }
+    const own = data.accounts.filter((a) => a.owner === who && !a.archived);
+    const bank = own.find((a) => a.type === 'bank');
+    if (!bank) p.push('Add a bank account first, on the Accounts page.');
+    if (p.length) throw new ValidationError(p);
+    if (bank.lastOpId === ctx.opId) return { id: bank.id };
+    let till = own.find((a) => a.type === 'cash');
+    if (!till) {
+      till = { id: `acc_${who}_cash`, name: `${data.profiles[who].name} - Cash`.slice(0, 40), owner: who, type: 'cash', openingBalance: 0, archived: false, version: 0, createdAt: ctx.now };
+      const old = data.accounts.find((a) => a.id === till.id); // archived or changed to another type earlier
+      if (old) till = { ...old, type: 'cash', archived: false }; else data.accounts.push(till);
+    }
+    const start = openingBalances(data, month);
+    const rest = (kind, id) => data.accounts.filter((a) => a.owner === who && a.id !== id && moneyKind(a) === kind).reduce((s, a) => s + (start.get(a.id) || 0), 0);
+    const put = (a, amount) => {
+      const rec = { ...a, openings: { ...a.openings, [month]: amount }, version: a.version + 1, updatedAt: ctx.now, updatedBy: ctx.actor, lastOpId: ctx.opId };
+      data.accounts[data.accounts.findIndex((x) => x.id === a.id)] = rec;
+    };
+    put(bank, upi - rest('upi', bank.id));
+    put(till, cash - rest('cash', till.id));
+    // Cash already entered from this month on must come out of cash, not UPI.
+    data.transactions.forEach((t, i) => {
+      if (t.deleted || t.date < `${month}-01` || t.kind === 'transfer' || t.payer !== who) return;
+      const accountId = payAccount(data, who, t.paymentMethod, t.accountId);
+      if (accountId !== t.accountId) data.transactions[i] = { ...t, accountId, version: t.version + 1, updatedAt: ctx.now, updatedBy: ctx.actor };
+    });
+    return { id: bank.id };
+  };
 }
 
 // ---------- transaction validation ----------
@@ -126,8 +182,9 @@ export function cleanTx(input, data) {
   const note = String(input.note ?? '').trim();
   if (note.length > 200) p.push('Keep the note under 200 characters.');
   const paymentMethod = kind !== 'transfer' && PAYMENT_METHODS.includes(input.paymentMethod) ? input.paymentMethod : null;
+  const fuel = kind === 'expense' && input.fuel ? cleanFuel(input, data, p) : null;
   if (p.length) throw new ValidationError(p);
-  return { kind, amount, date: input.date, payer: input.payer, accountId: input.accountId, toAccountId, scope, category, note, paymentMethod };
+  return { kind, amount, date: input.date, payer: input.payer, accountId: payAccount(data, input.payer, paymentMethod, input.accountId), toAccountId, scope, category, note, paymentMethod, ...(fuel ? { fuel } : {}) };
 }
 
 export function isInternalTransfer(tx, data) {
@@ -206,7 +263,7 @@ export function opUpdateTx(txId, baseVersion, patch, ctx) {
     if (cur.version !== baseVersion) throw new ConflictError(`${data.profiles[cur.updatedBy]?.name || 'Someone'} changed this transaction while you were editing. Open it again and redo your change.`);
     const merged = { ...cur, ...patch };
     const clean = cleanTx(merged, data);
-    const changed = Object.keys(clean).some((k) => (clean[k] ?? null) !== (cur[k] ?? null));
+    const changed = Object.keys(clean).some((k) => JSON.stringify(clean[k] ?? null) !== JSON.stringify(cur[k] ?? null));
     if (!changed) return { txId, eventIds: [], already: false, unchanged: true };
     const next = { ...cur, ...clean, version: cur.version + 1, updatedBy: ctx.actor, updatedAt: ctx.now, lastOpId: ctx.opId };
     data.transactions[i] = next;
@@ -297,7 +354,7 @@ export function opUpdateSettings(patch, ctx) {
   return (data) => {
     const cur = data.settings;
     if (cur.lastOpId === ctx.opId) return {};
-    const allowed = ['notifyOnEdit', 'notifyOnDelete', 'suppressInternalTransfers', 'notifySelf', 'autoMonthlyPdf', 'emailAlerts', 'nightlyReminder', 'nightlyEmail', 'missedDayAlerts', 'timeZone', 'expenseCategories', 'incomeCategories'];
+    const allowed = ['notifyOnEdit', 'notifyOnDelete', 'suppressInternalTransfers', 'notifySelf', 'autoMonthlyPdf', 'emailAlerts', 'nightlyReminder', 'nightlyEmail', 'missedDayAlerts', 'timeZone', 'expenseCategories', 'incomeCategories', 'vehicles'];
     const next = { ...cur };
     for (const k of allowed) if (k in patch) next[k] = clone(patch[k]);
     for (const k of ['notifyOnEdit', 'notifyOnDelete', 'suppressInternalTransfers', 'notifySelf', 'autoMonthlyPdf', 'emailAlerts', 'nightlyReminder', 'nightlyEmail', 'missedDayAlerts']) next[k] = !!next[k];
@@ -305,6 +362,7 @@ export function opUpdateSettings(patch, ctx) {
       next[k] = [...new Set((next[k] || []).map((c) => String(c).trim()).filter((c) => c && c.length <= 40))].slice(0, 60);
       if (!next[k].length) throw new ValidationError(['Keep at least one category.']);
     }
+    if ('vehicles' in patch) { const p = []; next.vehicles = cleanVehicles(next.vehicles, p); if (p.length) throw new ValidationError(p); }
     data.settings = { ...next, version: cur.version + 1, updatedAt: ctx.now, lastOpId: ctx.opId };
     return {};
   };
@@ -318,8 +376,10 @@ export function opUpdateProfile(id, patch, ctx) {
     if (cur.lastOpId === ctx.opId) return {};
     const name = 'name' in patch ? String(patch.name || '').trim().slice(0, 30) : cur.name;
     const email = 'email' in patch ? String(patch.email || '').trim().toLowerCase().slice(0, 120) : cur.email;
+    const upi = 'upi' in patch ? String(patch.upi || '').trim().toLowerCase() : (cur.upi || '');
     if (!name) throw new ValidationError(['Display name cannot be empty.']);
-    data.profiles[id] = { ...cur, name, email, version: cur.version + 1, updatedAt: ctx.now, lastOpId: ctx.opId };
+    if (upi && !UPI_RE.test(upi)) throw new ValidationError(['Enter a UPI ID like name@okhdfcbank.']);
+    data.profiles[id] = { ...cur, name, email, upi, version: cur.version + 1, updatedAt: ctx.now, lastOpId: ctx.opId };
     return {};
   };
 }
@@ -458,6 +518,49 @@ export function opRecordRecurring(id, txId, ctx) {
     const i = data.recurring.indexOf(r);
     data.recurring[i] = { ...r, nextDue: nextDate(r.nextDue, r.every), lastRecorded: r.nextDue, version: r.version + 1, updatedAt: ctx.now, updatedBy: ctx.actor, lastOpId: ctx.opId };
     return { ...res, recurringId: id };
+  };
+}
+
+// ---------- settling up: one of you pays the other back for shared costs ----------
+export const UPI_RE = /^[a-z0-9._-]{2,256}@[a-z][a-z0-9.-]{1,63}$/;
+
+// Record money one of you paid the other. Either of you can record it; the
+// other person is told. A wrong record can be removed (kept as a tombstone).
+export function opRecordSettlement(input, ctx) {
+  requireCtx(ctx);
+  return (data) => {
+    data.settlements ||= [];
+    const cur = data.settlements.find((s) => s.id === input.id);
+    if (cur && cur.lastOpId === ctx.opId) return { id: cur.id, eventIds: [], already: true };
+    if (cur && input.deleted) {
+      if (cur.deleted) return { id: cur.id, eventIds: [] };
+      const i = data.settlements.indexOf(cur);
+      data.settlements[i] = { ...cur, deleted: true, version: cur.version + 1, updatedAt: ctx.now, updatedBy: ctx.actor, lastOpId: ctx.opId };
+      return { id: cur.id, eventIds: [] };
+    }
+    if (cur) return { id: cur.id, eventIds: [], already: true };
+    const p = [];
+    if (!PROFILES.includes(input.from) || input.to !== otherOf(input.from)) p.push('Choose who paid whom.');
+    if (!Number.isInteger(input.amount) || input.amount <= 0 || input.amount > MAX_AMOUNT) p.push('Enter an amount above zero.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(input.date || ''))) p.push('Choose the date it was paid.');
+    const method = PAYMENT_METHODS.includes(input.method) ? input.method : 'UPI';
+    const ref = String(input.ref ?? '').trim();
+    if (ref.length > 40) p.push('Keep the reference under 40 characters.');
+    const note = String(input.note ?? '').trim();
+    if (note.length > 120) p.push('Keep the note under 120 characters.');
+    // The accounts the money left and reached. Both or neither: records from
+    // before this existed have none, and do not move any balance.
+    const moves = !!(input.accountId || input.toAccountId);
+    const owns = (id, who) => data.accounts.some((a) => a.id === id && a.owner === who);
+    if (moves && !p.length && !(owns(input.accountId, input.from) && owns(input.toAccountId, input.to))) p.push("Choose one of each person's own accounts.");
+    if (p.length) throw new ValidationError(p);
+    const s = { id: input.id, ...(moves ? { accountId: payAccount(data, input.from, method, input.accountId), toAccountId: payAccount(data, input.to, method, input.toAccountId) } : {}), from: input.from, to: input.to, amount: input.amount, date: input.date, method, ref, note, deleted: false,
+      version: 1, createdAt: ctx.now, createdBy: ctx.actor, updatedAt: ctx.now, updatedBy: ctx.actor, lastOpId: ctx.opId };
+    data.settlements.push(s);
+    const ev = { id: `evt_${ctx.opId}`, type: 'settle.recorded', settlementId: s.id, txId: null, actor: ctx.actor, at: ctx.now, version: 1, updatedAt: ctx.now,
+      notify: true, recipients: [otherOf(ctx.actor)], snapshot: { from: s.from, to: s.to, amount: s.amount, date: s.date, method, ref } };
+    data.events.push(ev);
+    return { id: s.id, eventIds: [ev.id] };
   };
 }
 

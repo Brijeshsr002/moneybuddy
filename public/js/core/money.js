@@ -127,17 +127,56 @@ export function series(data, { view = 'all', period = 'month', count = 6, today 
 
 // ---------- balances and savings ----------
 
-export function accountBalances(data) {
-  const bal = new Map(data.accounts.map((a) => [a.id, a.openingBalance || 0]));
+// An account starts from its opening balance, or from the newest month that
+// had its own opening balance set; only entries after that start are added.
+function ledger(data, lastMonth, counts) {
+  const bal = new Map(), from = new Map();
+  for (const a of data.accounts) {
+    const m = Object.keys(a.openings || {}).filter((k) => !lastMonth || k <= lastMonth).sort().pop();
+    bal.set(a.id, (m ? a.openings[m] : a.openingBalance) || 0);
+    from.set(a.id, m ? `${m}-01` : '');
+  }
+  const add = (id, date, amount) => { if (counts(date) && date >= (from.get(id) || '')) bal.set(id, (bal.get(id) || 0) + amount); };
   for (const t of activeTx(data)) {
-    if (t.kind === 'expense') bal.set(t.accountId, (bal.get(t.accountId) || 0) - t.amount);
-    else if (t.kind === 'income') bal.set(t.accountId, (bal.get(t.accountId) || 0) + t.amount);
-    else if (t.kind === 'transfer') {
-      bal.set(t.accountId, (bal.get(t.accountId) || 0) - t.amount);
-      bal.set(t.toAccountId, (bal.get(t.toAccountId) || 0) + t.amount);
-    }
+    add(t.accountId, t.date, t.kind === 'income' ? t.amount : -t.amount);
+    if (t.kind === 'transfer') add(t.toAccountId, t.date, t.amount);
+  }
+  // Settle-up payments move money like a transfer. Older ones have no accounts.
+  for (const s of data.settlements || []) {
+    if (s.deleted || !s.accountId || !s.toAccountId) continue;
+    add(s.accountId, s.date, -s.amount);
+    add(s.toAccountId, s.date, s.amount);
   }
   return bal;
+}
+
+export const accountBalances = (data) => ledger(data, null, () => true);
+export const openingBalances = (data, month) => ledger(data, month, (d) => d < `${month}-01`);
+const closingBalances = (data, month) => ledger(data, month, (d) => d <= periodRange(month, 'month').to);
+
+// Savings are kept apart: a month is about the money there is to spend.
+export const moneyKind = (a) => (a.type === 'cash' ? 'cash' : a.type === 'savings' ? 'savings' : 'upi');
+
+// One person's month in UPI and cash: opening + income - spent +/- moved = closing.
+// The closing is the next month's opening, unless that month was set by hand.
+export function monthMoney(data, who, month) {
+  const own = new Map(data.accounts.filter((a) => a.owner === who && moneyKind(a) !== 'savings').map((a) => [a.id, moneyKind(a)]));
+  const sum = (bal) => { const o = { upi: 0, cash: 0 }; for (const [id, k] of own) o[k] += bal.get(id) || 0; return o; };
+  const opening = sum(openingBalances(data, month)), closing = sum(closingBalances(data, month));
+  const income = { upi: 0, cash: 0 }, spent = { upi: 0, cash: 0 }, moved = { upi: 0, cash: 0 };
+  let joint = 0;
+  for (const t of activeTx(data)) {
+    if (!t.date.startsWith(month) || t.kind === 'transfer') continue;
+    const k = own.get(t.accountId);
+    if (k) (t.kind === 'income' ? income : spent)[k] += t.amount;
+    else if (t.kind === 'expense' && t.payer === who) joint += t.amount;
+  }
+  for (const k of ['upi', 'cash']) moved[k] = closing[k] - opening[k] - income[k] + spent[k];
+  const accounts = data.accounts.filter((a) => own.has(a.id));
+  const byHand = accounts.some((a) => a.openings && month in a.openings);
+  const set = accounts.some((a) => a.openingBalance || Object.keys(a.openings || {}).some((m) => m <= month));
+  const before = sum(closingBalances(data, previousPeriod(month, 'month')));
+  return { set, byHand, opening, income, spent, moved, closing, before, joint };
 }
 
 export const MILESTONES = [25, 50, 75, 100];
@@ -206,4 +245,30 @@ export function dueRecurring(data, today, days = 7) {
   const end = new Date(today + 'T00:00:00Z'); end.setUTCDate(end.getUTCDate() + days);
   const lim = end.toISOString().slice(0, 10);
   return (data.recurring || []).filter((r) => !r.deleted && r.active && r.nextDue <= lim).sort((a, b) => (a.nextDue < b.nextDue ? -1 : 1));
+}
+
+// Who owes whom for Shared and Home costs, split half and half.
+// Paid from a joint (together) account: nobody is owed anything.
+// Positive balance: Brijesh owes Koshika. Negative: Koshika owes Brijesh.
+export function sharedBalance(data, { to = null } = {}) {
+  const joint = new Set(data.accounts.filter((a) => a.owner === 'together').map((a) => a.id));
+  let balance = 0, sharedTotal = 0;
+  const paid = { me: 0, brijesh: 0 };
+  for (const t of activeTx(data)) {
+    if (t.kind !== 'expense' || (t.scope !== 'Shared' && t.scope !== 'Home')) continue;
+    if (to && t.date > to) continue;
+    if (joint.has(t.accountId)) continue;
+    sharedTotal += t.amount;
+    paid[t.payer] += t.amount;
+  }
+  balance = (paid.me - paid.brijesh) / 2;
+  const settled = { me: 0, brijesh: 0 };
+  for (const s of data.settlements || []) {
+    if (s.deleted || (to && s.date > to)) continue;
+    settled[s.from] += s.amount;
+    balance += s.from === 'brijesh' ? -s.amount : s.amount;
+  }
+  balance = Math.round(balance);
+  const owes = balance > 0 ? 'brijesh' : balance < 0 ? 'me' : null;
+  return { balance, amount: Math.abs(balance), owes, owedTo: owes ? (owes === 'me' ? 'brijesh' : 'me') : null, paid, settled, sharedTotal };
 }

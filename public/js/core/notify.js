@@ -44,6 +44,15 @@ export function formatEvent(ev, { names = { me: 'Koshika', brijesh: 'Brijesh' },
       tag: ev.id,
     };
   }
+  if (ev.type === 'settle.recorded') {
+    const from = names[s.from] || s.from, to = names[s.to] || s.to;
+    return {
+      title: 'Settle-up recorded',
+      body: `${who} recorded that ${from} paid ${to} ${formatINR(s.amount)} by ${s.method || 'UPI'} on ${formatDate(s.date)}${s.ref ? ` (ref ${s.ref})` : ''}.`,
+      url: `/#/settle?evt=${encodeURIComponent(ev.id)}`,
+      tag: ev.id,
+    };
+  }
   const amt = formatINR(s.amount);
   const payerNote = s.payer && s.payer !== ev.actor ? ` (paid by ${names[s.payer] || s.payer})` : '';
   const when = `${formatDate(s.date)} · added ${formatDateTime(ev.at, timeZone)}`;

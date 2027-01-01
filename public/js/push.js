@@ -1,5 +1,5 @@
 // Browser push notifications (Web Push). Needs the small backend in
-// netlify/functions. Without it, the app falls back to in-app alerts.
+// /api. Without it, the app falls back to in-app alerts.
 
 const ASKED_KEY = 'mb-push-asked';
 
@@ -37,7 +37,7 @@ export function setIdentity(v) { identity = v || {}; }
 async function api(cfg, path, { method = 'GET', body, token } = {}) {
   const res = await fetch(`${cfg.pushApiBase}/${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: /^Passcode\s/.test(token) ? token : `Bearer ${token}` } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: /^Family\s/.test(token) ? token : `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify({ ...body, ...identity }) : undefined,
   });
   let j = {};

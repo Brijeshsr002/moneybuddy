@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createPushCore } from '../netlify/lib/pushcore.mjs';
+import { createPushCore } from '../server/pushcore.mjs';
 import { opCreateTx } from '../public/js/core/model.js';
 import { freshData, ctx, expense } from './helpers.mjs';
 

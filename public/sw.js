@@ -1,10 +1,10 @@
 // Service worker: caches the app shell (not financial data) and shows pushes.
 
-const VERSION = 'mb-shell-v12';
+const VERSION = 'mb-shell-v27';
 const SHELL = [
-  '/', '/index.html', '/styles.css', '/config.js', '/manifest.webmanifest',
+  '/', '/index.html', '/app.css', '/fonts/manrope-latin.woff2', '/fonts/manrope-latin-ext.woff2', '/fonts/sora-latin.woff2', '/fonts/sora-latin-ext.woff2', '/config.js', '/manifest.webmanifest',
   '/js/app.js', '/js/ui.js', '/js/auth.js', '/js/push.js',
-  '/js/core/util.js', '/js/core/model.js', '/js/core/merge.js', '/js/core/money.js', '/js/core/notify.js', '/js/core/merchants.js', '/js/core/sync.js', '/js/core/insights.js', '/js/core/pdf.js', '/js/core/report.js',
+  '/js/core/util.js', '/js/core/fuel.js', '/js/core/model.js', '/js/core/merge.js', '/js/core/money.js', '/js/core/notify.js', '/js/core/merchants.js', '/js/core/sync.js', '/js/core/insights.js', '/js/core/pdf.js', '/js/core/report.js',
   '/js/storage/cache.js', '/js/storage/demo.js', '/js/storage/drive.js', '/js/storage/cloud.js',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/badge-96.png',
 ];
@@ -20,7 +20,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== self.location.origin) return; // Google APIs: never cached here
-  if (url.pathname.startsWith('/.netlify/') || url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/api/')) return;
   if (e.request.mode === 'navigate') {
     e.respondWith(fetch(e.request).catch(() => caches.match('/index.html')));
     return;

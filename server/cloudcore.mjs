@@ -1,16 +1,24 @@
-// Shared data kept in Netlify Blobs, independent of Netlify so it can be unit-tested.
+// Shared data kept in the site database, independent of the host so it can be unit-tested.
 //
 // Security model:
-// - Every call carries the family passcode ("Authorization: Passcode <code>").
-//   The real passcode lives only in the Netlify environment variable
-//   FAMILY_PASSCODE. It is compared in constant time.
+// - Every call carries the family passcode, who is calling (Koshika or
+//   Brijesh) and that person's own PIN:
+//   "Authorization: Family <base64url of {"pass","who","pin"}>".
+//   The real passcode lives only in the Vercel environment variable
+//   FAMILY_PASSCODE and is compared in constant time.
+// - Each person's PIN is set the first time they connect and stored only as a
+//   salted scrypt hash. Without it nobody can act as that person, even with
+//   the family passcode.
 // - Wrong passcodes are counted per caller; after 10 wrong tries in 15 minutes
 //   that caller is refused until the window ends.
 // - Saves are conditional: a save only lands if nobody else saved since the
 //   version the phone last read (otherwise 409 and the app merges and retries).
 // - The first save of each day keeps a copy of the previous data (30 days kept).
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual, scrypt as scryptCb, randomBytes } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const scrypt = promisify(scryptCb);
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -21,6 +29,20 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_TRIES = 10;
 const WINDOW_MS = 15 * 60 * 1000;
 const KEEP_BACKUPS = 30;
+
+const PROFILES = ['me', 'brijesh'];
+const PIN_RE = /^\d{4,8}$/;
+export const NAMES = { me: 'Koshika', brijesh: 'Brijesh' };
+
+// Read the Authorization header into { pass, who, pin, claim }.
+export function parseAuth(header) {
+  const m = /^Family\s+([A-Za-z0-9_-]{1,2000})$/.exec(String(header || '').trim());
+  if (!m) return null;
+  try {
+    const j = JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8'));
+    return j && typeof j === 'object' ? { pass: String(j.pass || ''), who: String(j.who || ''), pin: String(j.pin || ''), claim: j.claim === true } : null;
+  } catch { return null; }
+}
 
 const digest = (s) => createHash('sha256').update(String(s), 'utf8').digest();
 
@@ -40,16 +62,38 @@ export function createCloudCore({ store, passcode, now = () => new Date(), log =
   }
 
   async function checkKey(authHeader, caller = '') {
-    if (!secret) throw new HttpError(503, 'The shared database is not set up yet. Add FAMILY_PASSCODE in Netlify.');
+    if (!secret) throw new HttpError(503, 'The shared database is not set up yet. Add FAMILY_PASSCODE in Vercel, then redeploy.');
     const { key, count } = await failCount(caller);
     if (count >= MAX_TRIES) throw new HttpError(429, 'Too many wrong passcodes. Wait 15 minutes and try again.');
-    const m = /^Passcode\s+(.{1,200})$/.exec(authHeader || '');
-    const ok = !!m && timingSafeEqual(digest(m[1].trim()), digest(secret));
-    if (!ok) {
+    const a = parseAuth(authHeader);
+    const fail = async (msg, what) => {
       await store.setJSON(key, { count: count + 1 });
-      log('wrong passcode', count + 1);
-      throw new HttpError(401, m ? 'Wrong family passcode.' : 'Enter the family passcode.');
+      log(what, count + 1);
+      throw new HttpError(401, msg);
+    };
+    if (!a || !a.pass) throw new HttpError(401, 'Enter the family passcode and your PIN.');
+    if (!timingSafeEqual(digest(a.pass.trim()), digest(secret))) await fail('Wrong family passcode.', 'wrong passcode');
+    if (!PROFILES.includes(a.who)) throw new HttpError(401, 'Choose Koshika or Brijesh.');
+    if (!PIN_RE.test(a.pin)) throw new HttpError(401, 'Your PIN is 4 to 8 digits.');
+    const rec = await store.getWithMetadata(`pin/${a.who}`, { type: 'json' });
+    if (!rec || !rec.data) {
+      if (!a.claim) throw new HttpError(401, `${NAMES[a.who]} has no PIN yet. Connect again to set one.`);
+      const salt = randomBytes(16).toString('hex');
+      const hash = (await scrypt(a.pin, salt, 32)).toString('hex');
+      const r = await store.setJSON(`pin/${a.who}`, { salt, hash, at: now().toISOString() }, { onlyIfNew: true });
+      if (!r || r.modified === false) throw new HttpError(409, `${NAMES[a.who]} set a PIN just now. Try again.`);
+      log('pin set for', a.who);
+      return { profile: a.who, pinCreated: true };
     }
+    const got = await scrypt(a.pin, rec.data.salt, 32);
+    if (!timingSafeEqual(got, Buffer.from(rec.data.hash, 'hex'))) await fail(`Wrong PIN for ${NAMES[a.who]}.`, 'wrong pin');
+    return { profile: a.who, pinCreated: false };
+  }
+
+  // Forget a person's PIN so they can set a new one (run by the owner only).
+  async function resetPin(profile) {
+    if (!PROFILES.includes(profile)) throw new HttpError(400, 'Unknown person.');
+    await store.delete(`pin/${profile}`);
   }
 
   async function current() {
@@ -68,9 +112,11 @@ export function createCloudCore({ store, passcode, now = () => new Date(), log =
 
   return {
     checkKey,
+    resetPin,
+    async hasPin(profile) { return !!(await store.getWithMetadata(`pin/${profile}`, { type: 'json' }))?.data; },
 
     async meta() {
-      const cur = await store.getWithMetadata(DATA_KEY, { type: 'json' });
+      const cur = store.getMetadata ? await store.getMetadata(DATA_KEY) : await store.getWithMetadata(DATA_KEY, { type: 'json' });
       return { version: cur ? Number(cur.metadata?.version) || 1 : 0 };
     },
 

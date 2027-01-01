@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createPushCore, sendNightlyReminders, sendMissedDayAlerts } from '../netlify/lib/pushcore.mjs';
+import { createPushCore, sendNightlyReminders, sendMissedDayAlerts } from '../server/pushcore.mjs';
 import { opCreateTx, opCloseDay, isClosed, opClaimReport, opSaveReport, opUpsertGoal, opUpdateSettings } from '../public/js/core/model.js';
 import { merge } from '../public/js/core/merge.js';
 import { accountBalances } from '../public/js/core/money.js';
